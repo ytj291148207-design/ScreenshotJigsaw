@@ -1,9 +1,8 @@
 {
 	Filter = {
-		Bundles = (
-			"com.apple.springboard",
-			"com.apple.ScreenshotServicesService",
-			"com.apple.ScreenShotsService"
+		Executables = (
+			"ScreenshotServicesService",
+			"SpringBoard"
 		);
 	};
 }

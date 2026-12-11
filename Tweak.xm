@@ -81,24 +81,42 @@ static Class SJFindScreenshotControllerClass(void) {
     return found;
 }
 
+static BOOL SJClassImplementsSelector(Class cls, SEL sel) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        if (sel_isEqual(method_getName(methods[i]), sel)) {
+            found = YES;
+            break;
+        }
+    }
+    if (methods) free(methods);
+    return found;
+}
+
+/// 只在目标类自己的方法表上 hook，避免命中父类实现（例如 UIViewController 的
+/// viewDidLayoutSubviews），否则会影响整个进程的所有视图控制器。
+static void SJHookInstanceMethod(Class cls, SEL sel, IMP hook, IMP *original) {
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) return;
+
+    if (!SJClassImplementsSelector(cls, sel)) {
+        class_addMethod(cls, sel, method_getImplementation(method), method_getTypeEncoding(method));
+        method = class_getInstanceMethod(cls, sel);
+        if (!method) return;
+    }
+    MSHookMessageEx(cls, sel, hook, original);
+}
+
 static void SJInstallHooks(void) {
     if (SJHookTargetClass) return;
     Class cls = SJFindScreenshotControllerClass();
     if (!cls) return;
 
-    SEL selAppear = @selector(viewDidAppear:);
-    SEL selLayout = @selector(viewDidLayoutSubviews);
-    SEL selDisappear = @selector(viewWillDisappear:);
-
-    if (class_getInstanceMethod(cls, selAppear)) {
-        MSHookMessageEx(cls, selAppear, (IMP)SJ_viewDidAppear, &SJOrig_viewDidAppear);
-    }
-    if (class_getInstanceMethod(cls, selLayout)) {
-        MSHookMessageEx(cls, selLayout, (IMP)SJ_viewDidLayout, &SJOrig_viewDidLayout);
-    }
-    if (class_getInstanceMethod(cls, selDisappear)) {
-        MSHookMessageEx(cls, selDisappear, (IMP)SJ_viewWillDisappear, &SJOrig_viewWillDisappear);
-    }
+    SJHookInstanceMethod(cls, @selector(viewDidAppear:), (IMP)SJ_viewDidAppear, &SJOrig_viewDidAppear);
+    SJHookInstanceMethod(cls, @selector(viewDidLayoutSubviews), (IMP)SJ_viewDidLayout, &SJOrig_viewDidLayout);
+    SJHookInstanceMethod(cls, @selector(viewWillDisappear:), (IMP)SJ_viewWillDisappear, &SJOrig_viewWillDisappear);
 
     SJHookTargetClass = cls;
     NSLog(@"[ScreenshotJigsaw] hooked %s", class_getName(cls));
