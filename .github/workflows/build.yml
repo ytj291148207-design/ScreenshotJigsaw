@@ -1,0 +1,42 @@
+name: Build
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          export THEOS="$HOME/theos"
+          # roothide 分支与上游 100% 兼容，同时支持 rootless / roothide 两种 scheme
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$THEOS"
+          brew install ldid xz
+          curl -L -o /tmp/sdk.tar.xz https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+          mkdir -p "$THEOS/sdks"
+          tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Build rootless
+        run: |
+          make clean
+          make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 ARCHS="arm64 arm64e"
+          mkdir -p dist
+          cp packages/*.deb dist/ScreenshotJigsaw-rootless.deb
+
+      - name: Build roothide
+        run: |
+          make clean
+          make package THEOS_PACKAGE_SCHEME=roothide FINALPACKAGE=1 ARCHS="arm64 arm64e"
+          cp packages/*.deb dist/ScreenshotJigsaw-roothide.deb
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenshotJigsaw-debs
+          path: dist/*.deb
