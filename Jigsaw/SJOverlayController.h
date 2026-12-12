@@ -1,20 +1,23 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 在截图预览界面上挂「拼图」按钮。
+/// 在截图预览旁挂「拼图」按钮。
 ///
-/// 截图服务是以 remote alert 方式启动的，正常运行时没有 UIWindow，
-/// 系统只渲染 SSSDittoRemoteAlertViewController 的 view，
-/// 所以按钮必须挂到这个控制器的视图上。
+/// 按钮不一定非要和截图 UI 在同一个视图树里：这里用的是 SpringBoard 里的
+/// 一个独立浮层窗口，位置跟着截图 UI 的 frame 走。截图 UI 在哪个进程渲染
+/// 都不影响按钮的可见性和点击。
 @interface SJOverlayController : NSObject
 
 + (instancetype)sharedController;
 - (void)start;
 
-/// 控制器出现时调用（来自 hook），内部会按类名判断是不是截图宿主。
-- (void)considerHost:(id)host;
-- (void)hostWillDisappear:(id)host;
+/// 截图事件发生（来自 hook 或系统通知），启动一轮扫描。
+- (void)triggerScreenshot;
+
+/// 有窗口显示出来时调用，判断是不是截图界面。
+- (void)scanForScreenshotUI;
 
 @end
 

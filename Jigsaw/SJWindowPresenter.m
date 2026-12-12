@@ -1,17 +1,26 @@
 #import "SJWindowPresenter.h"
 #import "SJEditorViewController.h"
 
-typedef NS_ENUM(NSInteger, SJPresentationMode) {
-    SJPresentationModeNone = 0,
-    SJPresentationModeModal,
-    SJPresentationModeChild
-};
-
+static UIWindow *SJPanelWindow = nil;
 static UINavigationController *SJPanelNavigation = nil;
-static SJPresentationMode SJPanelMode = SJPresentationModeNone;
 static void (^SJPanelDismissHandler)(void) = nil;
+static __weak UIWindow *SJPreviousKeyWindow = nil;
 
 @implementation SJWindowPresenter
+
++ (UIWindowScene *)activeWindowScene {
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *fallback = nil;
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            if (scene.activationState == UISceneActivationStateForegroundActive) return windowScene;
+            if (!fallback) fallback = windowScene;
+        }
+        return fallback;
+    }
+    return nil;
+}
 
 + (void)presentFromHost:(nullable UIViewController *)host initialImage:(nullable UIImage *)image {
     [self presentFromHost:host initialImage:image onDismiss:nil];
@@ -21,10 +30,6 @@ static void (^SJPanelDismissHandler)(void) = nil;
            initialImage:(nullable UIImage *)image
               onDismiss:(nullable void (^)(void))onDismiss {
     if (SJPanelNavigation) return;
-    if (!host || !host.view) {
-        if (onDismiss) onDismiss();
-        return;
-    }
 
     SJEditorViewController *editor = [[SJEditorViewController alloc] initWithInitialImage:image];
     editor.onFinish = ^{
@@ -34,22 +39,29 @@ static void (^SJPanelDismissHandler)(void) = nil;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:editor];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
 
-    SJPanelDismissHandler = [onDismiss copy];
-    SJPanelNavigation = nav;
-
-    if (host.view.window) {
-        // 有窗口：正常模态展示，PHPicker 也能用
-        SJPanelMode = SJPresentationModeModal;
-        [host presentViewController:nav animated:YES completion:nil];
-    } else {
-        // 远程 view service 没有窗口，只能作为子控制器铺在宿主视图上
-        SJPanelMode = SJPresentationModeChild;
-        [host addChildViewController:nav];
-        nav.view.frame = host.view.bounds;
-        nav.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [host.view addSubview:nav.view];
-        [nav didMoveToParentViewController:host];
+    UIWindow *window = nil;
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *scene = [self activeWindowScene];
+        if (scene) window = [[UIWindow alloc] initWithWindowScene:scene];
     }
+    if (!window) {
+        window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    }
+
+    window.windowLevel = 999100.0;
+    window.backgroundColor = [UIColor systemBackgroundColor];
+    window.rootViewController = nav;
+    window.hidden = NO;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    SJPreviousKeyWindow = [UIApplication sharedApplication].keyWindow;
+#pragma clang diagnostic pop
+    [window makeKeyAndVisible];
+
+    SJPanelWindow = window;
+    SJPanelNavigation = nav;
+    SJPanelDismissHandler = [onDismiss copy];
 }
 
 + (BOOL)isUsingCustomWindow {
@@ -57,7 +69,7 @@ static void (^SJPanelDismissHandler)(void) = nil;
 }
 
 + (nullable UIWindow *)panelWindow {
-    return nil;
+    return SJPanelWindow;
 }
 
 + (void)dismiss {
@@ -65,20 +77,25 @@ static void (^SJPanelDismissHandler)(void) = nil;
     SJPanelDismissHandler = nil;
 
     UINavigationController *nav = SJPanelNavigation;
-    SJPresentationMode mode = SJPanelMode;
+    UIWindow *window = SJPanelWindow;
     SJPanelNavigation = nil;
-    SJPanelMode = SJPresentationModeNone;
+    SJPanelWindow = nil;
     if (!nav) {
         if (handler) handler();
         return;
     }
 
-    if (mode == SJPresentationModeModal) {
-        [nav.presentingViewController dismissViewControllerAnimated:YES completion:nil];
-    } else if (mode == SJPresentationModeChild) {
-        [nav willMoveToParentViewController:nil];
-        [nav.view removeFromSuperview];
-        [nav removeFromParentViewController];
+    if (nav.presentedViewController) {
+        [nav dismissViewControllerAnimated:NO completion:nil];
+    }
+
+    window.hidden = YES;
+    window.rootViewController = nil;
+
+    UIWindow *previous = SJPreviousKeyWindow;
+    SJPreviousKeyWindow = nil;
+    if (previous && !previous.hidden) {
+        [previous makeKeyWindow];
     }
 
     if (handler) handler();

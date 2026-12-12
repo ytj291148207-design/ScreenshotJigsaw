@@ -8,13 +8,14 @@
 
 static const NSInteger kSJButtonTag = 0x5A5A17;
 static const CGFloat kSJButtonSize = 46.0;
-static const NSTimeInterval kSJTickInterval = 0.2;
-/// 宿主刚出现时先等一小会儿，避免按钮在截图卡片还没布局好时闪一下。
-static const NSTimeInterval kSJAttachGrace = 1.2;
+static const NSTimeInterval kSJTickInterval = 0.15;
+/// 截图之后持续观察多久（截图 UI 有出现动画，偶尔还会被重新布局）。
+static const NSTimeInterval kSJActiveDuration = 14.0;
+/// 这么久还没找到截图 UI，就把按钮放到固定的左下角位置，至少保证能用。
+static const NSTimeInterval kSJFallbackAfter = 1.6;
 
 #pragma mark - 日志
 
-/// 依次尝试两个可写路径，方便用户用 Filza 直接把日志发回来。
 static NSString *SJLogPath(void) {
     static NSString *path = nil;
     static dispatch_once_t onceToken;
@@ -75,17 +76,48 @@ static BOOL SJClassNameContains(id object, const char *needle) {
     return name != NULL && strstr(name, needle) != NULL;
 }
 
+static UIWindowScene *SJActiveWindowScene(void) {
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *fallback = nil;
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            if (scene.activationState == UISceneActivationStateForegroundActive) return windowScene;
+            if (!fallback) fallback = windowScene;
+        }
+        return fallback;
+    }
+    return nil;
+}
+
+#pragma mark - 触摸穿透的浮层窗口
+
+/// 全屏透明窗口，只有按钮自己接收触摸，其余位置交给下层窗口。
+@interface SJTouchWindow : UIWindow
+@end
+
+@implementation SJTouchWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (hit == self) return nil;
+    if (hit == self.rootViewController.view) return nil;
+    return hit;
+}
+
+@end
+
 #pragma mark -
 
 @interface SJOverlayController ()
+@property (nonatomic, strong, nullable) SJTouchWindow *overlayWindow;
 @property (nonatomic, strong, nullable) UIButton *button;
 @property (nonatomic, strong, nullable) NSTimer *timer;
-@property (nonatomic, weak, nullable) UIViewController *host;
+@property (nonatomic, strong, nullable) NSTimer *watchTimer;
+@property (nonatomic, assign) NSTimeInterval activeSince;
+@property (nonatomic, assign) NSTimeInterval activeUntil;
+@property (nonatomic, assign) BOOL noticeShown;
 @property (nonatomic, assign) BOOL panelOpen;
-@property (nonatomic, assign) BOOL toastShown;
-@property (nonatomic, assign) BOOL attachedOnce;
-@property (nonatomic, assign) NSTimeInterval hostAppearedAt;
-@property (nonatomic, weak, nullable) id dismissTimer;
 @end
 
 @implementation SJOverlayController
@@ -99,16 +131,76 @@ static BOOL SJClassNameContains(id object, const char *needle) {
     return controller;
 }
 
+#pragma mark - 启动
+
 - (void)start {
     NSString *process = [NSProcessInfo processInfo].processName ?: @"?";
-    SJLog(@"v1.0.2 loaded, process=%@ pid=%d", process, getpid());
+    SJLog(@"v1.1.0 loaded, process=%@ pid=%d", process, getpid());
 
-    // 截图界面在 ScreenshotServicesService 里，SpringBoard 只是远程显示
-    if ([process isEqualToString:@"SpringBoard"]) {
-        SJLog(@"skip: SpringBoard");
+    // 只在 SpringBoard 里做 UI：这里的窗口一定会被渲染到屏幕上。
+    if (![process isEqualToString:@"SpringBoard"]) {
+        SJLog(@"skip UI: not SpringBoard");
         return;
     }
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onScreenshotNotification:)
+                                                 name:UIApplicationUserDidTakeScreenshotNotification
+                                               object:nil];
+    SJLog(@"watching: UIApplicationUserDidTakeScreenshotNotification");
+
+    // 第三重兜底：如果通知和 hook 都没命中，至少还能靠窗口类名发现截图界面。
+    __weak typeof(self) weakSelf = self;
+    self.watchTimer = [NSTimer timerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
+        [weakSelf watchTick];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.watchTimer forMode:NSRunLoopCommonModes];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf showBootNoticeIfNeeded];
+    });
+}
+
+- (void)watchTick {
+    if (![NSThread isMainThread]) return;
+    for (UIWindow *window in [self allWindows]) {
+        if (window == self.overlayWindow) continue;
+        if (window.hidden || window.alpha < 0.01) continue;
+        if (SJClassNameContains(window, "Screenshot") || SJClassNameContains(window, "Ditto")) {
+            if (!self.timer) SJLog(@"watch: found screenshot window %s", object_getClassName(window));
+            [self triggerScreenshot];
+            return;
+        }
+    }
+}
+
+#pragma mark - 截图事件
+
+- (void)onScreenshotNotification:(NSNotification *)notification {
+    SJLog(@"screenshot notification");
+    [self triggerScreenshot];
+}
+
+- (void)scanForScreenshotUI {
+    if (![NSThread isMainThread]) return;
+    if (self.panelOpen) return;
+    if (self.timer) return;
+
+    UIView *chrome = [self locateScreenshotChrome];
+    if (!chrome) return;
+
+    SJLog(@"window change: found chrome %s", object_getClassName(chrome));
+    [self triggerScreenshot];
+}
+
+- (void)triggerScreenshot {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (self.activeUntil <= now) {
+        self.activeSince = now;
+    }
+    self.activeUntil = now + kSJActiveDuration;
     [self startTimer];
+    [self tick];
 }
 
 - (void)startTimer {
@@ -120,45 +212,9 @@ static BOOL SJClassNameContains(id object, const char *needle) {
     [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
 }
 
-#pragma mark - 宿主判断
-
-- (BOOL)isScreenshotHost:(UIViewController *)controller {
-    const char *name = object_getClassName(controller);
-    if (!name) return NO;
-
-    if (strstr(name, "DittoRemoteAlert")) return YES;
-    if (strstr(name, "Screenshot") && strstr(name, "ViewController")) return YES;
-    if (strstr(name, "ScreenshotsView")) return YES;
-    return NO;
-}
-
-- (void)considerHost:(id)object {
-    if (![object isKindOfClass:[UIViewController class]]) return;
-    UIViewController *controller = (UIViewController *)object;
-    if (![self isScreenshotHost:controller]) return;
-    if (!controller.view) return;
-
-    // 已经有可用宿主时不再替换，避免内外两层控制器来回抢占
-    if (self.host && self.host != controller && self.host.view.superview) return;
-
-    BOOL isNewHost = (self.host != controller);
-    self.host = controller;
-    if (isNewHost || self.hostAppearedAt <= 0.0) {
-        self.hostAppearedAt = [NSDate timeIntervalSinceReferenceDate];
-        SJLog(@"host: %s view=%.0fx%.0f window=%@",
-              object_getClassName(controller),
-              controller.view.bounds.size.width,
-              controller.view.bounds.size.height,
-              controller.view.window ? NSStringFromClass([controller.view.window class]) : @"nil");
-    }
-
-    [self attachButtonToView:controller.view];
-    [self layoutForHost:controller];
-}
-
-- (void)hostWillDisappear:(id)object {
-    if (self.host != object) return;
-    [self detachButton];
+- (void)stopTimer {
+    [self.timer invalidate];
+    self.timer = nil;
 }
 
 #pragma mark - 主循环
@@ -171,354 +227,58 @@ static BOOL SJClassNameContains(id object, const char *needle) {
         return;
     }
 
-    UIViewController *host = self.host;
-    if (host) {
-        [self layoutForHost:host];
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now >= self.activeUntil) {
+        [self stopTimer];
+        [self hideButton];
         return;
     }
 
-    // 兜底：极少数版本可能是普通 App 形态，带窗口
-    [self fallbackWindowTick];
-}
+    if (self.panelOpen) return;
 
-#pragma mark - 视图层级
-
-- (UIView *)contentView {
-    UIViewController *host = self.host;
-    return host.view;
-}
-
-- (void)attachButtonToView:(UIView *)view {
-    if (!view) return;
-    UIButton *button = self.button;
-    if (button.superview != view) {
-        [button removeFromSuperview];
-        [view addSubview:button];
+    UIView *chrome = [self locateScreenshotChrome];
+    if (chrome) {
+        [self placeButtonBesideChrome:chrome];
+        return;
     }
-    [view bringSubviewToFront:button];
 
-    if (!self.attachedOnce) {
-        self.attachedOnce = YES;
-        SJLog(@"button attached to %s", object_getClassName(view));
+    if (now - self.activeSince >= kSJFallbackAfter) {
+        [self placeButtonAtFallback];
     }
 }
 
-- (void)detachButton {
-    if (!self.button.superview) return;
-    [self.button removeFromSuperview];
-    self.attachedOnce = NO;
-    self.hostAppearedAt = 0.0;
-}
+#pragma mark - 窗口
 
-#pragma mark - 找到截图卡片
+- (nullable SJTouchWindow *)ensureOverlayWindow {
+    if (self.overlayWindow) return self.overlayWindow;
 
-/// 截图卡片的类名形如 SSSScreenshotView；注意 SSSScreenshotsView 是容器，
-/// 名字里多一个 s，不会被 "ScreenshotView" 匹配到。
-- (nullable UIView *)previewCardInView:(UIView *)root {
-    UIView *best = nil;
-    CGFloat bestArea = 0.0;
-
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
-    NSUInteger guard = 0;
-    while (stack.count > 0 && guard++ < 5000) {
-        UIView *view = stack.lastObject;
-        [stack removeLastObject];
-
-        if (SJClassNameContains(view, "ScreenshotView") && !view.hidden && view.alpha > 0.01) {
-            CGRect rect = [view convertRect:view.bounds toView:root];
-            if (!CGRectIsEmpty(rect) && CGRectIntersectsRect(rect, root.bounds)) {
-                CGFloat area = rect.size.width * rect.size.height;
-                if (area > bestArea) {
-                    bestArea = area;
-                    best = view;
-                }
-            }
-        }
-        [stack addObjectsFromArray:view.subviews];
-    }
-    return best;
-}
-
-- (nullable UIImageView *)largestImageViewInView:(UIView *)root {
-    UIImageView *best = nil;
-    CGFloat bestArea = 0.0;
-
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
-    NSUInteger guard = 0;
-    while (stack.count > 0 && guard++ < 5000) {
-        UIView *view = stack.lastObject;
-        [stack removeLastObject];
-
-        if ([view isKindOfClass:[UIImageView class]] && view.tag != kSJButtonTag &&
-            !view.hidden && view.alpha > 0.01) {
-            UIImageView *imageView = (UIImageView *)view;
-            CGRect rect = [view convertRect:view.bounds toView:root];
-            CGFloat area = rect.size.width * rect.size.height;
-            if (imageView.image && area >= 60.0 * 60.0 && area > bestArea &&
-                CGRectIntersectsRect(rect, root.bounds)) {
-                bestArea = area;
-                best = imageView;
-            }
-        }
-        [stack addObjectsFromArray:view.subviews];
-    }
-    return best;
-}
-
-#pragma mark - 布局
-
-- (void)layoutForHost:(UIViewController *)host {
-    UIView *container = host.view;
-    if (!container || self.button.superview != container) return;
-
-    UIView *card = [self previewCardInView:container];
-    BOOL waited = ([NSDate timeIntervalSinceReferenceDate] - self.hostAppearedAt) > kSJAttachGrace;
-
-    // 卡片还没出现时先不挪动按钮，等界面稳定再贴过去
-    if (!card && !waited) return;
-
-    [self layoutButtonForCard:card inView:container];
-}
-
-- (void)layoutButtonForCard:(nullable UIView *)card inView:(UIView *)container {
-    UIButton *button = self.button;
-    const CGFloat width = CGRectGetWidth(container.bounds);
-    const CGFloat height = CGRectGetHeight(container.bounds);
-    UIEdgeInsets safe = UIEdgeInsetsZero;
-    if (@available(iOS 11.0, *)) {
-        safe = container.safeAreaInsets;
-    }
-
-    CGRect cardRect = CGRectNull;
-    if (card) {
-        cardRect = [card convertRect:card.bounds toView:container];
-    }
-
-    CGPoint origin = CGPointZero;
-    if (CGRectIsNull(cardRect) || CGRectIsEmpty(cardRect)) {
-        // 找不到卡片就贴在右侧垂直居中，至少保证能用
-        origin = CGPointMake(width - kSJButtonSize - 16.0, height / 2.0 - kSJButtonSize / 2.0);
-    } else {
-        BOOL fullscreen = (cardRect.size.width >= width * 0.72 && cardRect.size.height >= height * 0.72);
-        if (fullscreen) {
-            // 全屏编辑态：右侧垂直居中，避开顶部工具栏和底部工具条
-            origin = CGPointMake(width - kSJButtonSize - 14.0, CGRectGetMidY(cardRect) - kSJButtonSize / 2.0);
-        } else {
-            // 缩略图态：贴卡片右侧，垂直居中
-            CGFloat x = CGRectGetMaxX(cardRect) + 10.0;
-            CGFloat y = CGRectGetMidY(cardRect) - kSJButtonSize / 2.0;
-            if (x + kSJButtonSize > width - 8.0) {
-                x = CGRectGetMinX(cardRect) - kSJButtonSize - 10.0;
-                if (x < 8.0) {
-                    x = CGRectGetMidX(cardRect) - kSJButtonSize / 2.0;
-                    y = CGRectGetMinY(cardRect) - kSJButtonSize - 10.0;
-                    if (y < safe.top + 6.0) {
-                        y = CGRectGetMaxY(cardRect) + 10.0;
-                    }
-                }
-            }
-            origin = CGPointMake(x, y);
+    SJTouchWindow *window = nil;
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *scene = SJActiveWindowScene();
+        if (scene) {
+            window = [[SJTouchWindow alloc] initWithWindowScene:scene];
         }
     }
-
-    CGFloat minY = safe.top + 6.0;
-    CGFloat maxY = height - safe.bottom - kSJButtonSize - 6.0;
-    origin.y = MAX(minY, MIN(origin.y, MAX(minY, maxY)));
-    origin.x = MAX(8.0, MIN(origin.x, width - kSJButtonSize - 8.0));
-
-    button.frame = CGRectMake(round(origin.x), round(origin.y), kSJButtonSize, kSJButtonSize);
-    button.hidden = NO;
-    [self showToastIfNeededInView:container];
-}
-
-#pragma mark - 按钮
-
-- (UIButton *)button {
-    if (_button) return _button;
-
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    button.tag = kSJButtonTag;
-    button.translatesAutoresizingMaskIntoConstraints = YES;
-    button.frame = CGRectMake(0, 0, kSJButtonSize, kSJButtonSize);
-    button.accessibilityLabel = @"拼图";
-    button.accessibilityHint = @"把当前截图和其他截图拼成长图";
-
-    UIImage *icon = [UIImage systemImageNamed:@"rectangle.split.1x2.fill"];
-    if (!icon) icon = [UIImage systemImageNamed:@"square.grid.2x2.fill"];
-    if (!icon) icon = [UIImage systemImageNamed:@"plus"];
-
-    UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
-    config.image = icon;
-    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    config.baseBackgroundColor = [UIColor colorWithWhite:0.08 alpha:0.72];
-    config.baseForegroundColor = [UIColor whiteColor];
-    config.contentInsets = NSDirectionalEdgeInsetsMake(11, 11, 11, 11);
-    button.configuration = config;
-
-    button.layer.cornerRadius = kSJButtonSize / 2.0;
-    button.layer.cornerCurve = kCACornerCurveContinuous;
-    button.layer.shadowColor = [UIColor blackColor].CGColor;
-    button.layer.shadowOpacity = 0.3;
-    button.layer.shadowRadius = 8.0;
-    button.layer.shadowOffset = CGSizeMake(0, 2);
-    button.clipsToBounds = NO;
-
-    [button addTarget:self action:@selector(handleTap) forControlEvents:UIControlEventTouchUpInside];
-
-    button.hidden = YES;
-    _button = button;
-    return _button;
-}
-
-/// 首次挂上时弹一个很短的提示，用来区分「插件没加载」和「按钮位置不对」。
-- (void)showToastIfNeededInView:(UIView *)view {
-    if (self.toastShown) return;
-    self.toastShown = YES;
-
-    UILabel *label = [[UILabel alloc] init];
-    label.text = @"拼图 v1.0.2";
-    label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    label.textColor = [UIColor whiteColor];
-    label.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
-    label.textAlignment = NSTextAlignmentCenter;
-    label.layer.cornerRadius = 11.0;
-    label.layer.cornerCurve = kCACornerCurveContinuous;
-    label.clipsToBounds = YES;
-    label.alpha = 0.0;
-
-    [label sizeToFit];
-    CGFloat width = label.frame.size.width + 22.0;
-    CGFloat top = 8.0;
-    if (@available(iOS 11.0, *)) {
-        top += view.safeAreaInsets.top;
+    if (!window) {
+        window = [[SJTouchWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     }
-    label.frame = CGRectMake((CGRectGetWidth(view.bounds) - width) / 2.0, top, width, 22.0);
-    label.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    [view addSubview:label];
 
-    [UIView animateWithDuration:0.2 animations:^{
-        label.alpha = 1.0;
-    } completion:^(BOOL finished) {
-        [UIView animateWithDuration:0.3 delay:1.2 options:0 animations:^{
-            label.alpha = 0.0;
-        } completion:^(BOOL finished2) {
-            [label removeFromSuperview];
-        }];
-    }];
+    window.windowLevel = 999000.0;
+    window.backgroundColor = [UIColor clearColor];
+    window.opaque = NO;
+
+    UIViewController *root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor clearColor];
+    window.rootViewController = root;
+    window.hidden = NO;
+
+    self.overlayWindow = window;
+    SJLog(@"overlay window ready: %@ level=%.0f",
+          NSStringFromCGRect(window.frame), window.windowLevel);
+    return window;
 }
 
-#pragma mark - 点击
-
-- (void)handleTap {
-    if (self.panelOpen || [SJWindowPresenter isUsingCustomWindow]) return;
-
-    UIViewController *host = self.host;
-    if (!host) return;
-
-    UIImage *image = [self currentScreenshotImage];
-    SJLog(@"tap: host=%s image=%@", object_getClassName(host),
-          image ? NSStringFromCGSize(image.size) : @"nil");
-
-    self.panelOpen = YES;
-    [self setSystemDismissPaused:YES];
-
-    __weak typeof(self) weakSelf = self;
-    [SJWindowPresenter presentFromHost:host initialImage:image onDismiss:^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.panelOpen = NO;
-        [strongSelf setSystemDismissPaused:NO];
-    }];
-}
-
-#pragma mark - 取当前截图
-
-- (nullable UIViewController *)screenshotsViewControllerIn:(nullable UIViewController *)controller depth:(NSInteger)depth {
-    if (!controller || depth > 8) return nil;
-
-    const char *name = object_getClassName(controller);
-    if (name) {
-        BOOL exact = strstr(name, "SSSScreenshotsViewController") != NULL;
-        BOOL fuzzy = strstr(name, "Screenshot") != NULL && strstr(name, "ViewController") != NULL;
-        if (exact || fuzzy) return controller;
-    }
-    for (UIViewController *child in controller.childViewControllers) {
-        UIViewController *found = [self screenshotsViewControllerIn:child depth:depth + 1];
-        if (found) return found;
-    }
-    return [self screenshotsViewControllerIn:controller.presentedViewController depth:depth + 1];
-}
-
-- (nullable UIImage *)currentScreenshotImage {
-    UIViewController *controller = [self screenshotsViewControllerIn:self.host depth:0];
-    if (controller) {
-        id screenshot = nil;
-        @try {
-            screenshot = [controller valueForKey:@"currentScreenshot"];
-        } @catch (__unused NSException *exception) {
-        }
-        if (!screenshot) {
-            @try {
-                screenshot = [[controller valueForKey:@"visibleScreenshots"] firstObject];
-            } @catch (__unused NSException *exception) {
-            }
-        }
-        for (NSString *key in @[@"backingImage", @"image"]) {
-            @try {
-                id value = [screenshot valueForKey:key];
-                if ([value isKindOfClass:[UIImage class]]) return (UIImage *)value;
-            } @catch (__unused NSException *exception) {
-            }
-        }
-    }
-    return [self largestImageViewInView:self.host.view].image;
-}
-
-#pragma mark - 防止截图浮层自动消失
-
-/// 截图服务有个 6 秒无操作自动 dismiss 的计时器，面板打开时把它按住，
-/// 否则面板会跟着一起被销毁。
-- (void)setSystemDismissPaused:(BOOL)paused {
-    id timer = self.dismissTimer;
-    if (!timer) {
-        UIViewController *ditto = [self dittoRootController:self.host depth:0];
-        if (!ditto) {
-            SJLog(@"dismiss timer: ditto root not found");
-            return;
-        }
-        @try {
-            timer = [ditto valueForKey:@"_dismissTimer"];
-            if (!timer) timer = [ditto valueForKey:@"dismissTimer"];
-        } @catch (__unused NSException *exception) {
-        }
-        if (!timer) {
-            SJLog(@"dismiss timer: not found");
-            return;
-        }
-        self.dismissTimer = timer;
-    }
-    @try {
-        [timer setValue:@(paused) forKey:@"showingSharingUI"];
-        SJLog(@"dismiss timer paused=%d", paused);
-    } @catch (NSException *exception) {
-        SJLog(@"dismiss timer failed: %@", exception.reason);
-    }
-}
-
-- (nullable UIViewController *)dittoRootController:(nullable UIViewController *)controller depth:(NSInteger)depth {
-    if (!controller || depth > 8) return nil;
-    if (SJClassNameContains(controller, "DittoRoot")) return controller;
-
-    for (UIViewController *child in controller.childViewControllers) {
-        UIViewController *found = [self dittoRootController:child depth:depth + 1];
-        if (found) return found;
-    }
-    return [self dittoRootController:controller.presentedViewController depth:depth + 1];
-}
-
-#pragma mark - 兜底：普通 App 形态
-
-- (void)fallbackWindowTick {
+- (NSArray<UIWindow *> *)allWindows {
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
@@ -532,25 +292,324 @@ static BOOL SJClassNameContains(id object, const char *needle) {
         [windows addObjectsFromArray:[UIApplication sharedApplication].windows];
 #pragma clang diagnostic pop
     }
+    return windows;
+}
 
-    for (UIWindow *window in [windows reverseObjectEnumerator]) {
-        if (window == [SJWindowPresenter panelWindow]) continue;
-        if (window.hidden || window.alpha < 0.01) continue;
-        if (window.bounds.size.width < 200.0 || window.bounds.size.height < 200.0) continue;
+#pragma mark - 找到截图界面
 
-        UIView *card = [self previewCardInView:window];
-        if (!card) continue;
+- (BOOL)isScreenshotChrome:(UIView *)view screenArea:(CGFloat)screenArea {
+    if (view.hidden || view.alpha < 0.01) return NO;
+    if (view.tag == kSJButtonTag) return NO;
 
-        UIButton *button = self.button;
-        if (button.superview != window) {
-            [button removeFromSuperview];
-            [window addSubview:button];
+    const char *name = object_getClassName(view);
+    if (!name) return NO;
+
+    BOOL matched = NO;
+    if (strstr(name, "SSSScreenshot")) matched = YES;
+    else if (strstr(name, "ScreenshotChrome")) matched = YES;
+    else if (strstr(name, "ScreenshotWindow")) matched = YES;
+    else if (strstr(name, "DittoRemoteAlert")) matched = YES;
+    else if (strstr(name, "ScreenshotView")) matched = YES;
+
+    if (!matched) return NO;
+
+    CGFloat area = view.bounds.size.width * view.bounds.size.height;
+    if (area < 40.0 * 40.0) return NO;
+    if (area > screenArea * 1.25) return NO;
+    return YES;
+}
+
+- (nullable UIView *)bestChromeInView:(UIView *)root screenArea:(CGFloat)screenArea {
+    UIView *best = nil;
+    CGFloat bestArea = 0.0;
+
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    NSUInteger guard = 0;
+    while (stack.count > 0 && guard++ < 6000) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+
+        if (view != root && [self isScreenshotChrome:view screenArea:screenArea]) {
+            CGFloat area = view.bounds.size.width * view.bounds.size.height;
+            if (area > bestArea) {
+                bestArea = area;
+                best = view;
+            }
         }
-        [window bringSubviewToFront:button];
-        button.hidden = NO;
-        [self layoutButtonForCard:card inView:window];
+        if (view.subviews.count > 0) {
+            [stack addObjectsFromArray:view.subviews];
+        }
+    }
+    return best;
+}
+
+- (nullable UIView *)locateScreenshotChrome {
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    CGFloat screenArea = screen.width * screen.height;
+    UIView *best = nil;
+    CGFloat bestArea = 0.0;
+
+    for (UIWindow *window in [self allWindows]) {
+        if (window == self.overlayWindow) continue;
+        if (window.hidden || window.alpha < 0.01) continue;
+        if (window.bounds.size.width < 100.0 || window.bounds.size.height < 100.0) continue;
+
+        UIView *candidate = [self bestChromeInView:window screenArea:screenArea];
+        if (!candidate) continue;
+
+        CGFloat area = candidate.bounds.size.width * candidate.bounds.size.height;
+        if (area > bestArea) {
+            bestArea = area;
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+#pragma mark - 摆放按钮
+
+- (void)placeButtonBesideChrome:(UIView *)chrome {
+    [self ensureOverlayWindow];
+    UIWindow *window = [self displayWindow];
+    if (!window || !chrome.window) return;
+
+    CGRect rectInWindow = [chrome convertRect:chrome.bounds toView:chrome.window];
+    CGRect rect = [window convertRect:rectInWindow fromWindow:chrome.window];
+    if (CGRectIsEmpty(rect)) return;
+
+    CGFloat width = CGRectGetWidth(window.bounds);
+    CGFloat height = CGRectGetHeight(window.bounds);
+
+    BOOL fullscreen = (rect.size.width >= width * 0.7 && rect.size.height >= height * 0.7);
+
+    CGPoint origin = CGPointZero;
+    if (fullscreen) {
+        origin = CGPointMake(width - kSJButtonSize - 14.0, CGRectGetMidY(rect) - kSJButtonSize / 2.0);
+    } else {
+        CGFloat x = CGRectGetMaxX(rect) + 10.0;
+        CGFloat y = CGRectGetMidY(rect) - kSJButtonSize / 2.0;
+        if (x + kSJButtonSize > width - 8.0) {
+            x = CGRectGetMinX(rect) - kSJButtonSize - 10.0;
+        }
+        if (x < 8.0) {
+            x = CGRectGetMidX(rect) - kSJButtonSize / 2.0;
+            y = CGRectGetMinY(rect) - kSJButtonSize - 10.0;
+            if (y < 60.0) {
+                y = CGRectGetMaxY(rect) + 10.0;
+            }
+        }
+        origin = CGPointMake(x, y);
+    }
+
+    [self placeButtonAt:origin];
+}
+
+- (void)placeButtonAtFallback {
+    [self ensureOverlayWindow];
+    UIWindow *window = [self displayWindow];
+    if (!window) return;
+
+    CGFloat width = CGRectGetWidth(window.bounds);
+    CGFloat height = CGRectGetHeight(window.bounds);
+    UIEdgeInsets safe = window.safeAreaInsets;
+    CGFloat bottom = MAX(safe.bottom, 24.0);
+
+    // 截图缩略图固定在左下角，约屏幕宽度的 26%，按钮放在它正上方。
+    CGFloat thumb = width * 0.26;
+    CGFloat y = height - bottom - thumb - 10.0 - kSJButtonSize;
+
+    [self placeButtonAt:CGPointMake(16.0, y)];
+}
+
+- (nullable UIWindow *)topmostSystemWindow {
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    UIWindow *best = nil;
+    for (UIWindow *window in [self allWindows]) {
+        if (window == self.overlayWindow) continue;
+        if (window.hidden || window.alpha < 0.01) continue;
+        // 只要接近全屏的窗口，坐标系才和屏幕一致，按钮位置才不会偏。
+        CGFloat minSide = MIN(screen.width, screen.height);
+        if (MIN(window.bounds.size.width, window.bounds.size.height) < minSide * 0.9) continue;
+        if (!best || window.windowLevel > best.windowLevel) best = window;
+    }
+    return best;
+}
+
+/// 按钮最终挂在哪。优先用 SpringBoard 自己的顶层窗口——它一定在屏幕上、
+/// 一定盖在所有 App 之上；自建窗口只在极端情况下兜底。
+- (nullable UIWindow *)displayWindow {
+    UIWindow *system = [self topmostSystemWindow];
+    if (system) return system;
+    return [self ensureOverlayWindow];
+}
+
+- (void)placeButtonAt:(CGPoint)origin {
+    UIWindow *window = [self displayWindow];
+    if (!window) {
+        SJLog(@"place skipped: no window");
         return;
     }
+
+    CGFloat width = CGRectGetWidth(window.bounds);
+    CGFloat height = CGRectGetHeight(window.bounds);
+
+    origin.x = MAX(8.0, MIN(origin.x, width - kSJButtonSize - 8.0));
+    origin.y = MAX(60.0, MIN(origin.y, height - kSJButtonSize - 40.0));
+
+    UIButton *button = self.button;
+    if (button.superview != window) {
+        [button removeFromSuperview];
+        [window addSubview:button];
+        SJLog(@"button attached to %s", object_getClassName(window));
+    }
+    [window bringSubviewToFront:button];
+
+    CGRect frame = CGRectMake(round(origin.x), round(origin.y), kSJButtonSize, kSJButtonSize);
+    if (!CGRectEqualToRect(button.frame, frame)) {
+        button.frame = frame;
+    }
+    button.hidden = NO;
+}
+
+- (void)hideButton {
+    self.button.hidden = YES;
+    [self.button removeFromSuperview];
+}
+
+#pragma mark - 按钮
+
+- (UIButton *)button {
+    if (_button) return _button;
+
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    button.tag = kSJButtonTag;
+    button.translatesAutoresizingMaskIntoConstraints = YES;
+    button.frame = CGRectMake(0, 0, kSJButtonSize, kSJButtonSize);
+    button.accessibilityLabel = @"拼图";
+    button.accessibilityHint = @"把截图拼成长图";
+
+    UIImage *icon = [UIImage systemImageNamed:@"rectangle.split.1x2.fill"];
+    if (!icon) icon = [UIImage systemImageNamed:@"square.grid.2x2.fill"];
+    if (!icon) icon = [UIImage systemImageNamed:@"plus"];
+
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
+        config.image = icon;
+        config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        config.baseBackgroundColor = [UIColor colorWithWhite:0.06 alpha:0.78];
+        config.baseForegroundColor = [UIColor whiteColor];
+        config.contentInsets = NSDirectionalEdgeInsetsMake(11, 11, 11, 11);
+        button.configuration = config;
+    } else {
+        [button setImage:icon forState:UIControlStateNormal];
+        button.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.78];
+        button.tintColor = [UIColor whiteColor];
+    }
+
+    button.layer.cornerRadius = kSJButtonSize / 2.0;
+    button.layer.cornerCurve = kCACornerCurveContinuous;
+    button.layer.shadowColor = [UIColor blackColor].CGColor;
+    button.layer.shadowOpacity = 0.35;
+    button.layer.shadowRadius = 8.0;
+    button.layer.shadowOffset = CGSizeMake(0, 2);
+    button.clipsToBounds = NO;
+
+    [button addTarget:self action:@selector(handleTap) forControlEvents:UIControlEventTouchUpInside];
+
+    button.hidden = YES;
+    _button = button;
+    return _button;
+}
+
+- (void)handleTap {
+    if (self.panelOpen) return;
+    SJLog(@"button tapped");
+    self.panelOpen = YES;
+
+    // 面板自己带窗口，这里的 host 只做兜底，绝不能用 SpringBoard 的
+    // 根控制器去 present，否则会把主界面顶掉。
+    UIViewController *host = [self ensureOverlayWindow].rootViewController;
+    if (!host) {
+        SJLog(@"tap: no host controller");
+        self.panelOpen = NO;
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [SJWindowPresenter presentFromHost:host
+                          initialImage:nil
+                             onDismiss:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.panelOpen = NO;
+        // 面板关掉时截图卡片可能已经不在了，只有确实还在才重新挂按钮。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *chrome = [strongSelf locateScreenshotChrome];
+            if (!chrome) {
+                [strongSelf hideButton];
+                return;
+            }
+            strongSelf.activeSince = [NSDate timeIntervalSinceReferenceDate];
+            strongSelf.activeUntil = strongSelf.activeSince + 6.0;
+            [strongSelf startTimer];
+            [strongSelf placeButtonBesideChrome:chrome];
+        });
+    }];
+}
+
+#pragma mark - 加载提示（区分「没装上」和「位置不对」）
+
+- (BOOL)shouldShowBootNotice {
+    NSString *marker = @"/var/mobile/Library/Preferences/com.screenshot.jigsaw.notice-1.1.0";
+    NSFileManager *manager = [NSFileManager defaultManager];
+    if ([manager fileExistsAtPath:marker]) return NO;
+    [manager createDirectoryAtPath:[marker stringByDeletingLastPathComponent]
+       withIntermediateDirectories:YES
+                        attributes:nil
+                             error:NULL];
+    [manager createFileAtPath:marker contents:[NSData data] attributes:nil];
+    return YES;
+}
+
+- (void)showBootNoticeIfNeeded {
+    if (self.noticeShown) return;
+    self.noticeShown = YES;
+    if (![self shouldShowBootNotice]) return;
+
+    [self ensureOverlayWindow];
+    UIWindow *window = [self displayWindow];
+    if (!window) return;
+
+    UILabel *label = [[UILabel alloc] init];
+    label.text = @"拼图插件已加载 · 截图后看左下角";
+    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    label.textColor = [UIColor whiteColor];
+    label.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.82];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.layer.cornerRadius = 15.0;
+    label.layer.cornerCurve = kCACornerCurveContinuous;
+    label.clipsToBounds = YES;
+    label.alpha = 0.0;
+    label.tag = 0x5A5A18;
+
+    [label sizeToFit];
+    CGFloat labelWidth = label.frame.size.width + 28.0;
+    CGFloat width = CGRectGetWidth(window.bounds);
+    CGRect frame = CGRectMake((width - labelWidth) / 2.0, 60.0, labelWidth, 30.0);
+    label.frame = frame;
+    [window addSubview:label];
+
+    [UIView animateWithDuration:0.25 animations:^{
+        label.alpha = 1.0;
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:0.4 delay:2.6 options:0 animations:^{
+            label.alpha = 0.0;
+        } completion:^(BOOL finished2) {
+            [label removeFromSuperview];
+        }];
+    }];
+
+    SJLog(@"boot notice shown");
 }
 
 @end

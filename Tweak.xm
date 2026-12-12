@@ -3,8 +3,6 @@
 #import <objc/runtime.h>
 #import "Jigsaw/SJOverlayController.h"
 
-/// 不链接 substrate：用自己的 swizzle，避免某些越狱环境里 CydiaSubstrate.framework
-/// 缺失导致整个 dylib 根本加载不进来。
 static IMP SJSwizzle(Class cls, SEL sel, IMP replacement) {
     Method method = class_getInstanceMethod(cls, sel);
     if (!method) return NULL;
@@ -15,116 +13,85 @@ static IMP SJSwizzle(Class cls, SEL sel, IMP replacement) {
     return method_setImplementation(method, replacement);
 }
 
-#pragma mark - 远程弹窗控制器（截图 UI 的真实宿主）
+#pragma mark - 截图事件（多路捕获，任一生效即可）
 
-static IMP SJAlertOrigDidLoad = NULL;
-static IMP SJAlertOrigDidAppear = NULL;
-static IMP SJAlertOrigWillDisappear = NULL;
-
-static void SJAlertDidLoad(id self, SEL _cmd) {
-    if (SJAlertOrigDidLoad) {
-        ((void (*)(id, SEL))SJAlertOrigDidLoad)(self, _cmd);
-    }
-    @try {
-        [[SJOverlayController sharedController] considerHost:self];
-    } @catch (__unused NSException *exception) {
-    }
+/// SpringBoard 里跟截图有关的方法大多返回 void，只接这种，避免把取图 /
+/// 判定的方法换掉导致界面异常。
+static void SJScreenshotFired(id self, SEL _cmd) {
+    NSLog(@"[ScreenshotJigsaw] screenshot fired: -[%s %s]",
+          object_getClassName(self), sel_getName(_cmd));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[SJOverlayController sharedController] triggerScreenshot];
+    });
 }
 
-static void SJAlertDidAppear(id self, SEL _cmd, BOOL animated) {
-    if (SJAlertOrigDidAppear) {
-        ((void (*)(id, SEL, BOOL))SJAlertOrigDidAppear)(self, _cmd, animated);
-    }
-    @try {
-        [[SJOverlayController sharedController] considerHost:self];
-    } @catch (__unused NSException *exception) {
-    }
-}
+static void SJHookScreenshotClasses(void) {
+    NSArray<NSString *> *names = @[
+        @"SBScreenShotter",
+        @"SBScreenshotManager",
+        @"SSScreenshotManager"
+    ];
 
-static void SJAlertWillDisappear(id self, SEL _cmd, BOOL animated) {
-    if (SJAlertOrigWillDisappear) {
-        ((void (*)(id, SEL, BOOL))SJAlertOrigWillDisappear)(self, _cmd, animated);
-    }
-    @try {
-        [[SJOverlayController sharedController] hostWillDisappear:self];
-    } @catch (__unused NSException *exception) {
-    }
-}
-
-#pragma mark - UIViewController 兜底（类名可能随版本变化）
-
-static IMP SJVCOrigDidLoad = NULL;
-static IMP SJVCOrigDidAppear = NULL;
-static IMP SJVCOrigWillDisappear = NULL;
-
-static void SJVCDidLoad(id self, SEL _cmd) {
-    if (SJVCOrigDidLoad) {
-        ((void (*)(id, SEL))SJVCOrigDidLoad)(self, _cmd);
-    }
-    @try {
-        [[SJOverlayController sharedController] considerHost:self];
-    } @catch (__unused NSException *exception) {
-    }
-}
-
-static void SJVCDidAppear(id self, SEL _cmd, BOOL animated) {
-    if (SJVCOrigDidAppear) {
-        ((void (*)(id, SEL, BOOL))SJVCOrigDidAppear)(self, _cmd, animated);
-    }
-    @try {
-        [[SJOverlayController sharedController] considerHost:self];
-    } @catch (__unused NSException *exception) {
-    }
-}
-
-static void SJVCWillDisappear(id self, SEL _cmd, BOOL animated) {
-    if (SJVCOrigWillDisappear) {
-        ((void (*)(id, SEL, BOOL))SJVCOrigWillDisappear)(self, _cmd, animated);
-    }
-    @try {
-        [[SJOverlayController sharedController] hostWillDisappear:self];
-    } @catch (__unused NSException *exception) {
-    }
-}
-
-static Class SJFindRemoteAlertClass(void) {
-    Class known = NSClassFromString(@"SSSDittoRemoteAlertViewController");
-    if (known) return known;
-
-    int count = objc_getClassList(NULL, 0);
-    if (count <= 0) return Nil;
-    Class *classes = (Class *)malloc(sizeof(Class) * (NSUInteger)count);
-    if (!classes) return Nil;
-    count = objc_getClassList(classes, (int)count);
-    Class found = Nil;
-    for (int i = 0; i < count; i++) {
-        const char *name = class_getName(classes[i]);
-        if (!name) continue;
-        if (strstr(name, "DittoRemoteAlert")) {
-            found = classes[i];
-            break;
+    for (NSString *name in names) {
+        Class cls = NSClassFromString(name);
+        if (!cls) {
+            NSLog(@"[ScreenshotJigsaw] class not found: %@", name);
+            continue;
         }
+
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        if (!methods) continue;
+
+        for (unsigned int i = 0; i < count; i++) {
+            SEL sel = method_getName(methods[i]);
+            const char *selName = sel_getName(sel);
+            if (!selName || !strstr(selName, "creenshot")) continue;
+
+            const char *types = method_getTypeEncoding(methods[i]);
+            if (!types || types[0] != 'v') continue;
+
+            method_setImplementation(methods[i], (IMP)SJScreenshotFired);
+            NSLog(@"[ScreenshotJigsaw] hooked -[%@ %s]", name, selName);
+        }
+        free(methods);
     }
-    free(classes);
-    return found;
+}
+
+#pragma mark - 新窗口信号
+
+/// 截图预览每次出现都会带一个新的窗口（或把已有窗口显示出来）。
+/// 这里不判断类名，只借这个时机让控制器扫一次视图层级。
+static IMP SJOrigWindowSetHidden = NULL;
+
+static void SJWindowSetHidden(UIWindow *window, SEL _cmd, BOOL hidden) {
+    if (SJOrigWindowSetHidden) {
+        ((void (*)(id, SEL, BOOL))SJOrigWindowSetHidden)(window, _cmd, hidden);
+    }
+    if (hidden) return;
+
+    static NSTimeInterval lastScan = 0.0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastScan < 1.5) return;
+    lastScan = now;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [[SJOverlayController sharedController] scanForScreenshotUI];
+    });
 }
 
 __attribute__((constructor))
 static void SJInitialize(void) {
     @autoreleasepool {
-        Class alertClass = SJFindRemoteAlertClass();
-        if (alertClass) {
-            SJAlertOrigDidLoad = SJSwizzle(alertClass, @selector(viewDidLoad), (IMP)SJAlertDidLoad);
-            SJAlertOrigDidAppear = SJSwizzle(alertClass, @selector(viewDidAppear:), (IMP)SJAlertDidAppear);
-            SJAlertOrigWillDisappear = SJSwizzle(alertClass, @selector(viewWillDisappear:), (IMP)SJAlertWillDisappear);
-            NSLog(@"[ScreenshotJigsaw] hooked %s", class_getName(alertClass));
+        NSString *process = [NSProcessInfo processInfo].processName ?: @"";
+        NSLog(@"[ScreenshotJigsaw] injected into %@ (pid %d)", process, getpid());
+
+        if ([process isEqualToString:@"SpringBoard"]) {
+            SJHookScreenshotClasses();
+            SJOrigWindowSetHidden = SJSwizzle([UIWindow class], @selector(setHidden:), (IMP)SJWindowSetHidden);
+            NSLog(@"[ScreenshotJigsaw] window watcher installed (%s)",
+                  SJOrigWindowSetHidden ? "ok" : "skipped");
         }
-
-        // 版本差异兜底：挂在 UIViewController 上，由控制器按类名筛选
-        SJVCOrigDidLoad = SJSwizzle([UIViewController class], @selector(viewDidLoad), (IMP)SJVCDidLoad);
-        SJVCOrigDidAppear = SJSwizzle([UIViewController class], @selector(viewDidAppear:), (IMP)SJVCDidAppear);
-        SJVCOrigWillDisappear = SJSwizzle([UIViewController class], @selector(viewWillDisappear:), (IMP)SJVCWillDisappear);
-
         [[SJOverlayController sharedController] start];
     }
 }
