@@ -7,7 +7,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface SJWindowPresenter : NSObject
 
 + (void)presentFromHost:(nullable UIViewController *)host initialImage:(nullable UIImage *)image;
++ (void)presentFromHost:(nullable UIViewController *)host
+           initialImage:(nullable UIImage *)image
+              onDismiss:(nullable void (^)(void))onDismiss;
 + (BOOL)isUsingCustomWindow;
++ (nullable UIWindow *)panelWindow;
 + (void)dismiss;
 
 @end

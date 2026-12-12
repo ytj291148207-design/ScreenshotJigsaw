@@ -3,11 +3,20 @@
 
 static UIWindow *SJPanelWindow = nil;
 static BOOL SJUsingWindow = NO;
+static void (^SJPanelDismissHandler)(void) = nil;
 
 @implementation SJWindowPresenter
 
 + (void)presentFromHost:(nullable UIViewController *)host initialImage:(nullable UIImage *)image {
+    [self presentFromHost:host initialImage:image onDismiss:nil];
+}
+
++ (void)presentFromHost:(nullable UIViewController *)host
+           initialImage:(nullable UIImage *)image
+              onDismiss:(nullable void (^)(void))onDismiss {
     if (SJPanelWindow) return;
+
+    SJPanelDismissHandler = [onDismiss copy];
 
     SJEditorViewController *editor = [[SJEditorViewController alloc] initWithInitialImage:image];
     editor.onFinish = ^{
@@ -30,6 +39,8 @@ static BOOL SJUsingWindow = NO;
     } else if (host) {
         SJUsingWindow = NO;
         [host presentViewController:nav animated:YES completion:nil];
+    } else {
+        SJPanelDismissHandler = nil;
     }
 }
 
@@ -37,14 +48,25 @@ static BOOL SJUsingWindow = NO;
     return SJUsingWindow;
 }
 
++ (nullable UIWindow *)panelWindow {
+    return SJPanelWindow;
+}
+
 + (void)dismiss {
+    void (^handler)(void) = SJPanelDismissHandler;
+    SJPanelDismissHandler = nil;
+
     UIWindow *window = SJPanelWindow;
-    if (!window) return;
     SJPanelWindow = nil;
     SJUsingWindow = NO;
-    [window.rootViewController dismissViewControllerAnimated:NO completion:nil];
-    window.hidden = YES;
-    window.rootViewController = nil;
+
+    if (window) {
+        [window.rootViewController dismissViewControllerAnimated:NO completion:nil];
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
+
+    if (handler) handler();
 }
 
 + (nullable UIWindowScene *)activeSceneFromHost:(nullable UIViewController *)host {

@@ -1,6 +1,6 @@
 Package: com.screenshot.jigsaw
 Name: 截图拼图 ScreenshotJigsaw
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm
 Description: 在截图预览旁添加「拼图」按钮，一键把当前截图与相册中的多张截图拼成长图。支持 iOS 15 - 17.3.1，支持无根（rootless）与隐根（roothide）越狱。
 Homepage: https://github.com/ytj291148207-design/ScreenshotJigsaw

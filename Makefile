@@ -10,13 +10,12 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = ScreenshotJigsaw
 
 ScreenshotJigsaw_FILES = Tweak.xm \
-	Jigsaw/SJHookManager.m \
+	Jigsaw/SJOverlayController.m \
 	Jigsaw/SJWindowPresenter.m \
 	Jigsaw/SJEditorViewController.m \
 	Jigsaw/SJComposer.m
 
 ScreenshotJigsaw_CFLAGS = -fobjc-arc
 ScreenshotJigsaw_FRAMEWORKS = UIKit Foundation Photos PhotosUI CoreGraphics QuartzCore
-ScreenshotJigsaw_LIBRARIES = substrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk

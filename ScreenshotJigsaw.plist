@@ -1,8 +1,7 @@
 {
 	Filter = {
 		Executables = (
-			"ScreenshotServicesService",
-			"SpringBoard"
+			"ScreenshotServicesService"
 		);
 	};
 }
