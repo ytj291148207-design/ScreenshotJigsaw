@@ -1,8 +1,14 @@
 #import "SJWindowPresenter.h"
 #import "SJEditorViewController.h"
 
-static UIWindow *SJPanelWindow = nil;
-static BOOL SJUsingWindow = NO;
+typedef NS_ENUM(NSInteger, SJPresentationMode) {
+    SJPresentationModeNone = 0,
+    SJPresentationModeModal,
+    SJPresentationModeChild
+};
+
+static UINavigationController *SJPanelNavigation = nil;
+static SJPresentationMode SJPanelMode = SJPresentationModeNone;
 static void (^SJPanelDismissHandler)(void) = nil;
 
 @implementation SJWindowPresenter
@@ -14,9 +20,11 @@ static void (^SJPanelDismissHandler)(void) = nil;
 + (void)presentFromHost:(nullable UIViewController *)host
            initialImage:(nullable UIImage *)image
               onDismiss:(nullable void (^)(void))onDismiss {
-    if (SJPanelWindow) return;
-
-    SJPanelDismissHandler = [onDismiss copy];
+    if (SJPanelNavigation) return;
+    if (!host || !host.view) {
+        if (onDismiss) onDismiss();
+        return;
+    }
 
     SJEditorViewController *editor = [[SJEditorViewController alloc] initWithInitialImage:image];
     editor.onFinish = ^{
@@ -26,58 +34,54 @@ static void (^SJPanelDismissHandler)(void) = nil;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:editor];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
 
-    UIWindowScene *scene = [self activeSceneFromHost:host];
-    if (scene) {
-        UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
-        window.windowLevel = UIWindowLevelAlert + 2000.0;
-        window.frame = scene.coordinateSpace.bounds;
-        window.backgroundColor = [UIColor systemBackgroundColor];
-        window.rootViewController = nav;
-        window.hidden = NO;
-        SJPanelWindow = window;
-        SJUsingWindow = YES;
-    } else if (host) {
-        SJUsingWindow = NO;
+    SJPanelDismissHandler = [onDismiss copy];
+    SJPanelNavigation = nav;
+
+    if (host.view.window) {
+        // 有窗口：正常模态展示，PHPicker 也能用
+        SJPanelMode = SJPresentationModeModal;
         [host presentViewController:nav animated:YES completion:nil];
     } else {
-        SJPanelDismissHandler = nil;
+        // 远程 view service 没有窗口，只能作为子控制器铺在宿主视图上
+        SJPanelMode = SJPresentationModeChild;
+        [host addChildViewController:nav];
+        nav.view.frame = host.view.bounds;
+        nav.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [host.view addSubview:nav.view];
+        [nav didMoveToParentViewController:host];
     }
 }
 
 + (BOOL)isUsingCustomWindow {
-    return SJUsingWindow;
+    return SJPanelNavigation != nil;
 }
 
 + (nullable UIWindow *)panelWindow {
-    return SJPanelWindow;
+    return nil;
 }
 
 + (void)dismiss {
     void (^handler)(void) = SJPanelDismissHandler;
     SJPanelDismissHandler = nil;
 
-    UIWindow *window = SJPanelWindow;
-    SJPanelWindow = nil;
-    SJUsingWindow = NO;
+    UINavigationController *nav = SJPanelNavigation;
+    SJPresentationMode mode = SJPanelMode;
+    SJPanelNavigation = nil;
+    SJPanelMode = SJPresentationModeNone;
+    if (!nav) {
+        if (handler) handler();
+        return;
+    }
 
-    if (window) {
-        [window.rootViewController dismissViewControllerAnimated:NO completion:nil];
-        window.hidden = YES;
-        window.rootViewController = nil;
+    if (mode == SJPresentationModeModal) {
+        [nav.presentingViewController dismissViewControllerAnimated:YES completion:nil];
+    } else if (mode == SJPresentationModeChild) {
+        [nav willMoveToParentViewController:nil];
+        [nav.view removeFromSuperview];
+        [nav removeFromParentViewController];
     }
 
     if (handler) handler();
-}
-
-+ (nullable UIWindowScene *)activeSceneFromHost:(nullable UIViewController *)host {
-    if (host.view.window.windowScene) return host.view.window.windowScene;
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]] &&
-            scene.activationState == UISceneActivationStateForegroundActive) {
-            return (UIWindowScene *)scene;
-        }
-    }
-    return nil;
 }
 
 @end

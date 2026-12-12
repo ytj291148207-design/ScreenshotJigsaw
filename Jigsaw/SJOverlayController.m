@@ -9,7 +9,7 @@
 static const NSInteger kSJButtonTag = 0x5A5A17;
 static const CGFloat kSJButtonSize = 46.0;
 static const NSTimeInterval kSJTickInterval = 0.2;
-/// 窗口刚出现时先等一小会儿，避免按钮在截图卡片还没布局好时闪一下。
+/// 宿主刚出现时先等一小会儿，避免按钮在截图卡片还没布局好时闪一下。
 static const NSTimeInterval kSJAttachGrace = 1.2;
 
 #pragma mark - 日志
@@ -80,10 +80,12 @@ static BOOL SJClassNameContains(id object, const char *needle) {
 @interface SJOverlayController ()
 @property (nonatomic, strong, nullable) UIButton *button;
 @property (nonatomic, strong, nullable) NSTimer *timer;
-@property (nonatomic, weak, nullable) UIWindow *hostWindow;
+@property (nonatomic, weak, nullable) UIViewController *host;
 @property (nonatomic, assign) BOOL panelOpen;
+@property (nonatomic, assign) BOOL toastShown;
 @property (nonatomic, assign) BOOL attachedOnce;
-@property (nonatomic, assign) NSTimeInterval windowAppearedAt;
+@property (nonatomic, assign) NSTimeInterval hostAppearedAt;
+@property (nonatomic, weak, nullable) id dismissTimer;
 @end
 
 @implementation SJOverlayController
@@ -99,14 +101,13 @@ static BOOL SJClassNameContains(id object, const char *needle) {
 
 - (void)start {
     NSString *process = [NSProcessInfo processInfo].processName ?: @"?";
-    SJLog(@"v1.0.1 loaded, process=%@ pid=%d", process, getpid());
+    SJLog(@"v1.0.2 loaded, process=%@ pid=%d", process, getpid());
 
-    // 只处理截图服务；SpringBoard 里渲染的是远程视图，不在这里加按钮。
+    // 截图界面在 ScreenshotServicesService 里，SpringBoard 只是远程显示
     if ([process isEqualToString:@"SpringBoard"]) {
         SJLog(@"skip: SpringBoard");
         return;
     }
-
     [self startTimer];
 }
 
@@ -117,7 +118,47 @@ static BOOL SJClassNameContains(id object, const char *needle) {
         [weakSelf tick];
     }];
     [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
-    [self tick];
+}
+
+#pragma mark - 宿主判断
+
+- (BOOL)isScreenshotHost:(UIViewController *)controller {
+    const char *name = object_getClassName(controller);
+    if (!name) return NO;
+
+    if (strstr(name, "DittoRemoteAlert")) return YES;
+    if (strstr(name, "Screenshot") && strstr(name, "ViewController")) return YES;
+    if (strstr(name, "ScreenshotsView")) return YES;
+    return NO;
+}
+
+- (void)considerHost:(id)object {
+    if (![object isKindOfClass:[UIViewController class]]) return;
+    UIViewController *controller = (UIViewController *)object;
+    if (![self isScreenshotHost:controller]) return;
+    if (!controller.view) return;
+
+    // 已经有可用宿主时不再替换，避免内外两层控制器来回抢占
+    if (self.host && self.host != controller && self.host.view.superview) return;
+
+    BOOL isNewHost = (self.host != controller);
+    self.host = controller;
+    if (isNewHost || self.hostAppearedAt <= 0.0) {
+        self.hostAppearedAt = [NSDate timeIntervalSinceReferenceDate];
+        SJLog(@"host: %s view=%.0fx%.0f window=%@",
+              object_getClassName(controller),
+              controller.view.bounds.size.width,
+              controller.view.bounds.size.height,
+              controller.view.window ? NSStringFromClass([controller.view.window class]) : @"nil");
+    }
+
+    [self attachButtonToView:controller.view];
+    [self layoutForHost:controller];
+}
+
+- (void)hostWillDisappear:(id)object {
+    if (self.host != object) return;
+    [self detachButton];
 }
 
 #pragma mark - 主循环
@@ -130,61 +171,50 @@ static BOOL SJClassNameContains(id object, const char *needle) {
         return;
     }
 
-    UIWindow *window = [self screenshotWindow];
-    if (!window) {
-        self.windowAppearedAt = 0.0;
-        [self detachButton];
+    UIViewController *host = self.host;
+    if (host) {
+        [self layoutForHost:host];
         return;
     }
 
-    if (self.windowAppearedAt <= 0.0) {
-        self.windowAppearedAt = [NSDate timeIntervalSinceReferenceDate];
-        SJLog(@"window appeared: %@ %@", NSStringFromClass([window class]), NSStringFromCGSize(window.bounds.size));
-    }
-
-    UIView *card = [self previewCardInWindow:window];
-    if (!card) {
-        card = [self largestImageViewInWindow:window];
-    }
-
-    BOOL waited = ([NSDate timeIntervalSinceReferenceDate] - self.windowAppearedAt) > kSJAttachGrace;
-    if (!card && !waited) return;
-
-    self.hostWindow = window;
-    [self attachButtonToWindow:window];
-    [self layoutButtonForCard:card inWindow:window];
+    // 兜底：极少数版本可能是普通 App 形态，带窗口
+    [self fallbackWindowTick];
 }
 
-- (nullable UIWindow *)screenshotWindow {
-    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
-        }
-    }
-    if (windows.count == 0) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [windows addObjectsFromArray:[UIApplication sharedApplication].windows];
-#pragma clang diagnostic pop
-    }
+#pragma mark - 视图层级
 
-    for (UIWindow *window in [windows reverseObjectEnumerator]) {
-        if (window == [SJWindowPresenter panelWindow]) continue;
-        if (window.hidden || window.alpha < 0.01) continue;
-        if (window.bounds.size.width < 200.0 || window.bounds.size.height < 200.0) continue;
-        return window;
+- (UIView *)contentView {
+    UIViewController *host = self.host;
+    return host.view;
+}
+
+- (void)attachButtonToView:(UIView *)view {
+    if (!view) return;
+    UIButton *button = self.button;
+    if (button.superview != view) {
+        [button removeFromSuperview];
+        [view addSubview:button];
     }
-    return nil;
+    [view bringSubviewToFront:button];
+
+    if (!self.attachedOnce) {
+        self.attachedOnce = YES;
+        SJLog(@"button attached to %s", object_getClassName(view));
+    }
+}
+
+- (void)detachButton {
+    if (!self.button.superview) return;
+    [self.button removeFromSuperview];
+    self.attachedOnce = NO;
+    self.hostAppearedAt = 0.0;
 }
 
 #pragma mark - 找到截图卡片
 
 /// 截图卡片的类名形如 SSSScreenshotView；注意 SSSScreenshotsView 是容器，
 /// 名字里多一个 s，不会被 "ScreenshotView" 匹配到。
-- (nullable UIView *)previewCardInWindow:(UIWindow *)window {
-    UIView *root = window.rootViewController.view ?: window;
+- (nullable UIView *)previewCardInView:(UIView *)root {
     UIView *best = nil;
     CGFloat bestArea = 0.0;
 
@@ -194,10 +224,9 @@ static BOOL SJClassNameContains(id object, const char *needle) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
 
-        if (SJClassNameContains(view, "ScreenshotView") && view.window == window &&
-            !view.hidden && view.alpha > 0.01) {
-            CGRect rect = [view convertRect:view.bounds toView:window];
-            if (!CGRectIsEmpty(rect) && CGRectIntersectsRect(rect, window.bounds)) {
+        if (SJClassNameContains(view, "ScreenshotView") && !view.hidden && view.alpha > 0.01) {
+            CGRect rect = [view convertRect:view.bounds toView:root];
+            if (!CGRectIsEmpty(rect) && CGRectIntersectsRect(rect, root.bounds)) {
                 CGFloat area = rect.size.width * rect.size.height;
                 if (area > bestArea) {
                     bestArea = area;
@@ -210,8 +239,7 @@ static BOOL SJClassNameContains(id object, const char *needle) {
     return best;
 }
 
-- (nullable UIImageView *)largestImageViewInWindow:(UIWindow *)window {
-    UIView *root = window.rootViewController.view ?: window;
+- (nullable UIImageView *)largestImageViewInView:(UIView *)root {
     UIImageView *best = nil;
     CGFloat bestArea = 0.0;
 
@@ -224,10 +252,10 @@ static BOOL SJClassNameContains(id object, const char *needle) {
         if ([view isKindOfClass:[UIImageView class]] && view.tag != kSJButtonTag &&
             !view.hidden && view.alpha > 0.01) {
             UIImageView *imageView = (UIImageView *)view;
-            CGRect rect = [view convertRect:view.bounds toView:window];
+            CGRect rect = [view convertRect:view.bounds toView:root];
             CGFloat area = rect.size.width * rect.size.height;
             if (imageView.image && area >= 60.0 * 60.0 && area > bestArea &&
-                CGRectIntersectsRect(rect, window.bounds)) {
+                CGRectIntersectsRect(rect, root.bounds)) {
                 bestArea = area;
                 best = imageView;
             }
@@ -235,6 +263,72 @@ static BOOL SJClassNameContains(id object, const char *needle) {
         [stack addObjectsFromArray:view.subviews];
     }
     return best;
+}
+
+#pragma mark - 布局
+
+- (void)layoutForHost:(UIViewController *)host {
+    UIView *container = host.view;
+    if (!container || self.button.superview != container) return;
+
+    UIView *card = [self previewCardInView:container];
+    BOOL waited = ([NSDate timeIntervalSinceReferenceDate] - self.hostAppearedAt) > kSJAttachGrace;
+
+    // 卡片还没出现时先不挪动按钮，等界面稳定再贴过去
+    if (!card && !waited) return;
+
+    [self layoutButtonForCard:card inView:container];
+}
+
+- (void)layoutButtonForCard:(nullable UIView *)card inView:(UIView *)container {
+    UIButton *button = self.button;
+    const CGFloat width = CGRectGetWidth(container.bounds);
+    const CGFloat height = CGRectGetHeight(container.bounds);
+    UIEdgeInsets safe = UIEdgeInsetsZero;
+    if (@available(iOS 11.0, *)) {
+        safe = container.safeAreaInsets;
+    }
+
+    CGRect cardRect = CGRectNull;
+    if (card) {
+        cardRect = [card convertRect:card.bounds toView:container];
+    }
+
+    CGPoint origin = CGPointZero;
+    if (CGRectIsNull(cardRect) || CGRectIsEmpty(cardRect)) {
+        // 找不到卡片就贴在右侧垂直居中，至少保证能用
+        origin = CGPointMake(width - kSJButtonSize - 16.0, height / 2.0 - kSJButtonSize / 2.0);
+    } else {
+        BOOL fullscreen = (cardRect.size.width >= width * 0.72 && cardRect.size.height >= height * 0.72);
+        if (fullscreen) {
+            // 全屏编辑态：右侧垂直居中，避开顶部工具栏和底部工具条
+            origin = CGPointMake(width - kSJButtonSize - 14.0, CGRectGetMidY(cardRect) - kSJButtonSize / 2.0);
+        } else {
+            // 缩略图态：贴卡片右侧，垂直居中
+            CGFloat x = CGRectGetMaxX(cardRect) + 10.0;
+            CGFloat y = CGRectGetMidY(cardRect) - kSJButtonSize / 2.0;
+            if (x + kSJButtonSize > width - 8.0) {
+                x = CGRectGetMinX(cardRect) - kSJButtonSize - 10.0;
+                if (x < 8.0) {
+                    x = CGRectGetMidX(cardRect) - kSJButtonSize / 2.0;
+                    y = CGRectGetMinY(cardRect) - kSJButtonSize - 10.0;
+                    if (y < safe.top + 6.0) {
+                        y = CGRectGetMaxY(cardRect) + 10.0;
+                    }
+                }
+            }
+            origin = CGPointMake(x, y);
+        }
+    }
+
+    CGFloat minY = safe.top + 6.0;
+    CGFloat maxY = height - safe.bottom - kSJButtonSize - 6.0;
+    origin.y = MAX(minY, MIN(origin.y, MAX(minY, maxY)));
+    origin.x = MAX(8.0, MIN(origin.x, width - kSJButtonSize - 8.0));
+
+    button.frame = CGRectMake(round(origin.x), round(origin.y), kSJButtonSize, kSJButtonSize);
+    button.hidden = NO;
+    [self showToastIfNeededInView:container];
 }
 
 #pragma mark - 按钮
@@ -271,76 +365,46 @@ static BOOL SJClassNameContains(id object, const char *needle) {
 
     [button addTarget:self action:@selector(handleTap) forControlEvents:UIControlEventTouchUpInside];
 
+    button.hidden = YES;
     _button = button;
     return _button;
 }
 
-- (void)attachButtonToWindow:(UIWindow *)window {
-    UIButton *button = self.button;
-    if (button.superview != window) {
-        [button removeFromSuperview];
-        [window addSubview:button];
+/// 首次挂上时弹一个很短的提示，用来区分「插件没加载」和「按钮位置不对」。
+- (void)showToastIfNeededInView:(UIView *)view {
+    if (self.toastShown) return;
+    self.toastShown = YES;
+
+    UILabel *label = [[UILabel alloc] init];
+    label.text = @"拼图 v1.0.2";
+    label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    label.textColor = [UIColor whiteColor];
+    label.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.layer.cornerRadius = 11.0;
+    label.layer.cornerCurve = kCACornerCurveContinuous;
+    label.clipsToBounds = YES;
+    label.alpha = 0.0;
+
+    [label sizeToFit];
+    CGFloat width = label.frame.size.width + 22.0;
+    CGFloat top = 8.0;
+    if (@available(iOS 11.0, *)) {
+        top += view.safeAreaInsets.top;
     }
-    [window bringSubviewToFront:button];
-    button.hidden = NO;
+    label.frame = CGRectMake((CGRectGetWidth(view.bounds) - width) / 2.0, top, width, 22.0);
+    label.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+    [view addSubview:label];
 
-    if (!self.attachedOnce) {
-        self.attachedOnce = YES;
-        SJLog(@"button attached");
-    }
-}
-
-- (void)detachButton {
-    if (!self.button.superview) return;
-    [self.button removeFromSuperview];
-    self.attachedOnce = NO;
-    self.windowAppearedAt = 0.0;
-}
-
-- (void)layoutButtonForCard:(nullable UIView *)card inWindow:(UIWindow *)window {
-    UIButton *button = self.button;
-    const CGFloat width = window.bounds.size.width;
-    const CGFloat height = window.bounds.size.height;
-    UIEdgeInsets safe = window.safeAreaInsets;
-
-    CGRect cardRect = CGRectNull;
-    if (card && card.window == window) {
-        cardRect = [card convertRect:card.bounds toView:window];
-    }
-
-    CGPoint origin = CGPointZero;
-    if (CGRectIsNull(cardRect) || CGRectIsEmpty(cardRect)) {
-        // 找不到卡片就贴在右侧垂直居中，至少保证能用
-        origin = CGPointMake(width - kSJButtonSize - 16.0, height / 2.0 - kSJButtonSize / 2.0);
-    } else {
-        BOOL fullscreen = (cardRect.size.width >= width * 0.72 && cardRect.size.height >= height * 0.72);
-        if (fullscreen) {
-            // 全屏编辑态：右侧垂直居中，避开顶部工具栏和底部工具条
-            origin = CGPointMake(width - kSJButtonSize - 14.0, CGRectGetMidY(cardRect) - kSJButtonSize / 2.0);
-        } else {
-            // 缩略图态：贴卡片右侧，垂直居中
-            CGFloat x = CGRectGetMaxX(cardRect) + 10.0;
-            CGFloat y = CGRectGetMidY(cardRect) - kSJButtonSize / 2.0;
-            if (x + kSJButtonSize > width - 8.0) {
-                x = CGRectGetMinX(cardRect) - kSJButtonSize - 10.0;
-                if (x < 8.0) {
-                    x = CGRectGetMidX(cardRect) - kSJButtonSize / 2.0;
-                    y = CGRectGetMinY(cardRect) - kSJButtonSize - 10.0;
-                    if (y < safe.top + 6.0) {
-                        y = CGRectGetMaxY(cardRect) + 10.0;
-                    }
-                }
-            }
-            origin = CGPointMake(x, y);
-        }
-    }
-
-    CGFloat minY = safe.top + 6.0;
-    CGFloat maxY = height - safe.bottom - kSJButtonSize - 6.0;
-    origin.y = MAX(minY, MIN(origin.y, MAX(minY, maxY)));
-    origin.x = MAX(8.0, MIN(origin.x, width - kSJButtonSize - 8.0));
-
-    button.frame = CGRectMake(round(origin.x), round(origin.y), kSJButtonSize, kSJButtonSize);
+    [UIView animateWithDuration:0.2 animations:^{
+        label.alpha = 1.0;
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:0.3 delay:1.2 options:0 animations:^{
+            label.alpha = 0.0;
+        } completion:^(BOOL finished2) {
+            [label removeFromSuperview];
+        }];
+    }];
 }
 
 #pragma mark - 点击
@@ -348,9 +412,11 @@ static BOOL SJClassNameContains(id object, const char *needle) {
 - (void)handleTap {
     if (self.panelOpen || [SJWindowPresenter isUsingCustomWindow]) return;
 
-    UIViewController *host = self.hostWindow.rootViewController;
+    UIViewController *host = self.host;
+    if (!host) return;
+
     UIImage *image = [self currentScreenshotImage];
-    SJLog(@"tap: host=%@ image=%@", NSStringFromClass([host class]),
+    SJLog(@"tap: host=%s image=%@", object_getClassName(host),
           image ? NSStringFromCGSize(image.size) : @"nil");
 
     self.panelOpen = YES;
@@ -384,7 +450,7 @@ static BOOL SJClassNameContains(id object, const char *needle) {
 }
 
 - (nullable UIImage *)currentScreenshotImage {
-    UIViewController *controller = [self screenshotsViewControllerIn:self.hostWindow.rootViewController depth:0];
+    UIViewController *controller = [self screenshotsViewControllerIn:self.host depth:0];
     if (controller) {
         id screenshot = nil;
         @try {
@@ -405,7 +471,7 @@ static BOOL SJClassNameContains(id object, const char *needle) {
             }
         }
     }
-    return [self largestImageViewInWindow:self.hostWindow].image;
+    return [self largestImageViewInView:self.host.view].image;
 }
 
 #pragma mark - 防止截图浮层自动消失
@@ -413,18 +479,25 @@ static BOOL SJClassNameContains(id object, const char *needle) {
 /// 截图服务有个 6 秒无操作自动 dismiss 的计时器，面板打开时把它按住，
 /// 否则面板会跟着一起被销毁。
 - (void)setSystemDismissPaused:(BOOL)paused {
-    UIViewController *ditto = [self dittoRootController:self.hostWindow.rootViewController depth:0];
-    if (!ditto) {
-        SJLog(@"dismiss timer: ditto root not found");
-        return;
-    }
-    @try {
-        id timer = [ditto valueForKey:@"_dismissTimer"];
-        if (!timer) timer = [ditto valueForKey:@"dismissTimer"];
+    id timer = self.dismissTimer;
+    if (!timer) {
+        UIViewController *ditto = [self dittoRootController:self.host depth:0];
+        if (!ditto) {
+            SJLog(@"dismiss timer: ditto root not found");
+            return;
+        }
+        @try {
+            timer = [ditto valueForKey:@"_dismissTimer"];
+            if (!timer) timer = [ditto valueForKey:@"dismissTimer"];
+        } @catch (__unused NSException *exception) {
+        }
         if (!timer) {
             SJLog(@"dismiss timer: not found");
             return;
         }
+        self.dismissTimer = timer;
+    }
+    @try {
         [timer setValue:@(paused) forKey:@"showingSharingUI"];
         SJLog(@"dismiss timer paused=%d", paused);
     } @catch (NSException *exception) {
@@ -441,6 +514,43 @@ static BOOL SJClassNameContains(id object, const char *needle) {
         if (found) return found;
     }
     return [self dittoRootController:controller.presentedViewController depth:depth + 1];
+}
+
+#pragma mark - 兜底：普通 App 形态
+
+- (void)fallbackWindowTick {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
+        }
+    }
+    if (windows.count == 0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [windows addObjectsFromArray:[UIApplication sharedApplication].windows];
+#pragma clang diagnostic pop
+    }
+
+    for (UIWindow *window in [windows reverseObjectEnumerator]) {
+        if (window == [SJWindowPresenter panelWindow]) continue;
+        if (window.hidden || window.alpha < 0.01) continue;
+        if (window.bounds.size.width < 200.0 || window.bounds.size.height < 200.0) continue;
+
+        UIView *card = [self previewCardInView:window];
+        if (!card) continue;
+
+        UIButton *button = self.button;
+        if (button.superview != window) {
+            [button removeFromSuperview];
+            [window addSubview:button];
+        }
+        [window bringSubviewToFront:button];
+        button.hidden = NO;
+        [self layoutButtonForCard:card inView:window];
+        return;
+    }
 }
 
 @end

@@ -99,12 +99,13 @@ make package THEOS_PACKAGE_SCHEME=roothide FINALPACKAGE=1
 ## 实现原理
 
 ```
-ScreenshotServicesService
-├── 每 0.2s 扫描本进程窗口，识别截图窗口
-├── 在视图树里找截图卡片（SSSScreenshotView，缩略图/全屏编辑态同一类）
-├── 把圆形按钮加到窗口顶层：贴卡片右侧垂直居中；全屏编辑态贴右侧居中
+ScreenshotServicesService（remote alert 方式启动，没有常规 App 窗口）
+├── hook SSSDittoRemoteAlertViewController 的 viewDidLoad / viewDidAppear
+├── 按钮挂到该控制器的 view 顶层（系统远程渲染的就是这棵子树）
+├── 每 0.2s 在视图树里找截图卡片 SSSScreenshotView，贴到右侧垂直居中
+│   └── 全屏编辑态改为右侧居中，避开顶部工具栏与底部工具条
 ├── 取当前截图：SSSScreenshotsViewController.currentScreenshot → backingImage
-├── 点击按钮 → 独立 UIWindow（windowLevel = Alert + 2000）
+├── 点击按钮 → 模态展示拼图面板
 │   └── 打开面板时把截图服务的 6 秒自动消失计时器按住，面板不会被一起关掉
 └── SJEditorViewController
     ├── PHPicker 多选（无需相册读取权限）
@@ -114,9 +115,9 @@ ScreenshotServicesService
 
 几个关键取舍：
 
-- **不 hook 私有类**：截图预览由 `ScreenshotServicesService` 进程自己渲染，类名在大版本间会改名（`SSSScreenshotsViewController` 就是四个 S 加复数）。改成直接扫描窗口和视图树，系统改名也不影响。
-- **挂在窗口而不是控制器视图上**：截图卡片的祖先视图可能裁剪子视图，挂在 `UIWindow` 顶层不会被裁掉，也不受控制器重建影响。
-- **独立 UIWindow**：截图浮层几秒后会自动消失，直接 present 在截图服务控制器上会被一起销毁。
+- **只 hook 一个私有类**：`SSSDittoRemoteAlertViewController`，截图界面就是这个远程弹窗的内容控制器；另外在 `UIViewController` 上留了一层按类名筛选的兜底，防止大版本改名。
+- **挂在控制器视图而不是窗口**：截图服务是 remote alert，进程里即使有 window，系统也只渲染该控制器的 view 子树，挂到 window 上的兄弟视图根本不会出现在屏幕上。
+- **不链接 substrate**：swizzle 用 `method_setImplementation` 自己做，避免某些越狱环境缺 `CydiaSubstrate.framework` 时整个 dylib 加载失败。
 - **PHPicker 而不是 PHImageManager**：PHPicker 在独立进程选择，不需要「读取相册」权限描述，避免注入进程因缺少 `NSPhotoLibraryUsageDescription` 被系统杀掉。
 - **40MP 上限**：截图服务进程内存配额比 App 小，输出过大容易 OOM，超过时自动等比缩放。
 - **只出 arm64 切片**：Linux 交叉工具链的 clang 无法生成 arm64e ABI v2（ptrauth）代码，强行编 arm64e 会被系统按 v2 规则调用而触发指针认证崩溃。arm64 切片在 arm64e 设备上由 dyld 以兼容模式加载，功能与稳定性都正常。若在 macOS + Xcode 下编译，可用 `make ARCHS="arm64 arm64e"` 得到原生 arm64e 版本。
@@ -146,17 +147,21 @@ ScreenshotJigsaw/
 
 **按钮没出现？**
 
-先确认装的是对应越狱类型的包（rootless 装 `-rootless.deb`，roothide 装 `-roothide.deb`），装完 respring，然后截一张图，用 Filza 看日志 `/var/mobile/Library/Logs/ScreenshotJigsaw.log`：
+先确认装的是对应越狱类型的包（rootless 装 `-rootless.deb`，roothide 装 `-roothide.deb`），装完 respring，然后截一张图：
+
+- 看到顶部短暂弹出「拼图 v1.0.2」→ 注入和渲染都正常，接下来只可能是按钮位置问题
+- 什么都没看到 → 看日志 `/var/mobile/Library/Logs/ScreenshotJigsaw.log`（Filza 打开）
 
 | 日志内容 | 含义 |
 | --- | --- |
 | 文件不存在 | 插件没被注入：包类型装错，或注入器没加载 dylib |
 | `loaded, process=ScreenshotServicesService` | 注入成功 |
-| `window appeared: ...` | 已经识别到截图窗口 |
-| `button attached` | 按钮已挂上，接下来是位置问题 |
+| `hooked SSSDittoRemoteAlertViewController` | 找到了截图界面的宿主类 |
+| `host: SSSDittoRemoteAlertViewController ...` | 捕获到截图控制器 |
+| `button attached to ...` | 按钮已挂上，接下来是位置问题 |
 | `tap: host=... image=...` | 按钮可以正常点击 |
 
-日志里没有 `window appeared` 说明截图窗口没被识别，把日志提交到 Issues 即可。
+日志里没有 `host:` 说明控制器没被捕获，把整份日志提交到 Issues 即可。
 
 **保存失败？**
 系统截图服务通常已有相册写入权限。若被拒绝，面板会提供「用分享方式保存」的兜底入口，可在分享面板里选「存储图像」。
